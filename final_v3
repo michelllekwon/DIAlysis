@@ -1,0 +1,588 @@
+library(shiny)
+library(shinydashboard)
+library(dplyr)
+library(DT)
+library(readr)
+library(openxlsx)
+library(tidyr)
+
+options(shiny.maxRequestSize = 100 * 1024^2)
+
+# ---------- helpers ----------
+num_clean <- function(v) {
+  v <- suppressWarnings(as.numeric(v))
+  v[!is.finite(v)] <- NA_real_
+  v
+}
+n_finite <- function(v) sum(is.finite(v))
+safe_ttest <- function(x, y) {
+  x <- num_clean(x); x <- x[is.finite(x)]
+  y <- num_clean(y); y <- y[is.finite(y)]
+  if (length(x) < 2 || length(y) < 2) return(list(t = NA_real_, p = NA_real_))
+  out <- tryCatch(t.test(x, y), error = function(e) NULL)
+  if (is.null(out)) list(t = NA_real_, p = NA_real_) else list(t = unname(out$statistic), p = out$p.value)
+}
+
+ui <- dashboardPage(
+  dashboardHeader(title = "DIAlysis"),
+  dashboardSidebar(
+    sidebarMenu(
+      menuItem("Data Input",           tabName = "data_input",     icon = icon("upload")),
+      menuItem("Data Engineering",     tabName = "col_select",     icon = icon("columns")),
+      menuItem("Filtering & Missing",  tabName = "filter_missing", icon = icon("filter")),
+      menuItem("Control & Group",      tabName = "control_group",  icon = icon("sliders-h")),
+      menuItem("Summary & Report",     tabName = "summary_report", icon = icon("file")),
+      menuItem("Comparison",           tabName = "comparison",     icon = icon("exchange")),
+      menuItem("Statistical Analysis", tabName = "analysis_stats", icon = icon("calculator"))
+    )
+  ),
+  dashboardBody(
+    tags$head(tags$style(HTML(".dataTables_wrapper { overflow-x: auto; }"))),
+    tabItems(
+      # Data Input
+      tabItem("data_input",
+              h2("Step 1: Upload or load dataset"),
+              fileInput("file_data", "CSV or TSV", accept = c(".csv", ".tsv")),
+              actionButton("load_example", "Load Example"),
+              br(), br(),
+              DTOutput("raw_table")
+      ),
+      
+      # Column Selection
+      tabItem("col_select",
+              h2("Step 2: Select columns"),
+              fluidRow(
+                column(4,
+                       uiOutput("choose_bait_col"),
+                       uiOutput("choose_prey_col"),
+                       uiOutput("choose_intensity_col"),
+                       uiOutput("choose_other_cols")
+                ),
+                column(8,
+                       h4("Preview"),
+                       DTOutput("selected_cols_table")
+                )
+              )
+      ),
+      
+      # Filtering & Missing — now with imputation
+      tabItem("filter_missing",
+              h2("Step 3: Build t-test and Save"),
+              fluidRow(
+                column(4,
+                       uiOutput("fm_control_baits_ui"),
+                       uiOutput("fm_test_bait_ui"),
+                       tags$hr(),
+                       radioButtons("fm_impute", "Imputation for t-test (Intensity):",
+                                    choices = list("None"="none","Remove rows"="remove",
+                                                   "Zero"="zero","Column mean"="mean"),
+                                    selected = "none"),
+                       br(),
+                       actionButton("save_bait1", "Save as Bait 1"),
+                       actionButton("save_bait2", "Save as Bait 2"),
+                       br(), br(),
+                       downloadButton("download_filter_ttest", "Download Excel of t-test"),
+                       br(), br(),
+                       textOutput("fm_status")
+                ),
+                column(8,
+                       h4("t-test: all preys, Test vs Controls"),
+                       DTOutput("filter_ttest_table")
+                )
+              )
+      ),
+      
+      # Control & Group — now with imputation
+      tabItem("control_group",
+              h2("Step 4: Control and group comparison"),
+              fluidRow(
+                column(4,
+                       selectizeInput("control_bait", "Control bait(s)", choices = NULL, multiple = TRUE),
+                       selectizeInput("test_bait",    "Test bait",       choices = NULL),
+                       sliderInput("ctrl_q", "Q value cutoff (%)", min = 0.5, max = 5, value = 1, step = 0.1),
+                       tags$hr(),
+                       radioButtons("ctrl_impute", "Imputation for comparison (Intensity):",
+                                    choices = list("None"="none","Remove rows"="remove",
+                                                   "Zero"="zero","Column mean"="mean"),
+                                    selected = "none"),
+                       tags$hr(),
+                       actionButton("compress_controls", "Compress controls"),
+                       br(),
+                       tags$small(tags$em("Toggle uses top 3 control values per prey")),
+                       br(),
+                       strong("Compression status:"), textOutput("compress_status")
+                ),
+                column(8,
+                       h4("Shared prey"),
+                       DTOutput("ctrl_shared_table"),
+                       h4("Unique to control"),
+                       DTOutput("ctrl_unique_control"),
+                       h4("Unique to test"),
+                       DTOutput("ctrl_unique_bait")
+                )
+              )
+      ),
+      
+      # Summary
+      tabItem("summary_report",
+              h2("Step 5: Summary and report"),
+              DTOutput("processed_data_table"), br(),
+              DTOutput("summary_table"),        br(),
+              downloadButton("download_report",  "Download data"),
+              downloadButton("download_summary", "Download summary")
+      ),
+      
+      # Comparison
+      tabItem("comparison",
+              h2("Step 6: Comparison using saved baits"),
+              sliderInput("saved_comp_q", "Q value cutoff (%)", min = 0.5, max = 5, value = 1, step = 0.1),
+              fluidRow(
+                column(6,
+                       h4("Bait 1"),
+                       textOutput("bait1_label"),
+                       DTOutput("bait1_preview")
+                ),
+                column(6,
+                       h4("Bait 2"),
+                       textOutput("bait2_label"),
+                       DTOutput("bait2_preview")
+                )
+              ),
+              tags$hr(),
+              h3("Compare Bait 1 vs Bait 2 on shared preys"),
+              DTOutput("saved_comp_table"),
+              br(),
+              downloadButton("download_saved_comparison", "Download Excel of Bait1 vs Bait2")
+      ),
+      
+      # Statistical analysis
+      tabItem("analysis_stats",
+              h2("Step 7: Statistical analysis"),
+              h4("Use saved Bait 1 and Bait 2"),
+              sliderInput("saved_analysis_q", "Q value cutoff (%)", min = 0.5, max = 5, value = 1, step = 0.1),
+              fluidRow(
+                column(4, uiOutput("saved_preys_ui")),
+                column(8, DTOutput("saved_analysis_table"), br(), verbatimTextOutput("saved_analysis_text"))
+              ),
+              tags$hr(),
+              h4("Manual controls (optional)"),
+              sliderInput("manual_analysis_q", "Q value cutoff (%)", min = 0.5, max = 5, value = 1, step = 0.1),
+              fluidRow(
+                column(4, uiOutput("analysis_control_ui"), uiOutput("analysis_test_ui"), uiOutput("analysis_preys_ui")),
+                column(8, DTOutput("analysis_table"), br(), verbatimTextOutput("analysis_text"))
+              )
+      )
+    )
+  )
+)
+
+server <- function(input, output, session) {
+  saved <- reactiveValues(bait1 = NULL, bait2 = NULL)
+  raw_data <- reactiveVal()
+  
+  # compression toggle
+  compress_on <- reactiveVal(FALSE)
+  observeEvent(input$compress_controls, { compress_on(!compress_on()) })
+  output$compress_status <- renderText({
+    if (compress_on()) "ON (using top 3 control values per prey)" else "OFF"
+  })
+  
+  # load
+  observeEvent(input$file_data, {
+    df <- {
+      ext <- tools::file_ext(input$file_data$name)
+      if (tolower(ext) == "tsv") read.delim(input$file_data$datapath)
+      else read_csv(input$file_data$datapath, show_col_types = FALSE)
+    }
+    raw_data(df)
+  })
+  observeEvent(input$load_example, {
+    raw_data(data.frame(
+      Bait        = rep(c("EML4-ALKV1", "CTRL_A", "CTRL_B"), each = 10),
+      PG.Genes    = rep(c("ILVBL","C11orf98","PDLIM1","ACOT7","MYO1C","PSMD12","CLIC1","IGF2BP3","PLOD2","PES1"), 3),
+      PG.Quantity = c(1,13.67,17.33,2.67,7.33,3,9,4,5.33,15.33,
+                      2,11.5,16.0,3.1,6.8,2.9,8.0,4.2,5.0,14.7,
+                      1.8,12.1,15.2,2.6,7.0,3.2,8.6,4.1,5.3,14.9)
+    ))
+  })
+  output$raw_table <- renderDT({ req(raw_data()); datatable(raw_data(), options = list(scrollX = TRUE)) })
+  
+  # column selection
+  output$choose_bait_col <- renderUI({
+    req(raw_data()); selectInput("bait_col", "Bait column",
+                                 choices = names(raw_data()),
+                                 selected = names(raw_data())[1])
+  })
+  output$choose_prey_col <- renderUI({
+    req(raw_data()); selectInput("prey_col", "Prey column",
+                                 choices = names(raw_data()),
+                                 selected = names(raw_data())[2])
+  })
+  output$choose_intensity_col <- renderUI({
+    req(raw_data()); selectInput("intensity_col", "Intensity column",
+                                 choices = names(raw_data()),
+                                 selected = names(raw_data())[3])
+  })
+  output$choose_other_cols <- renderUI({
+    req(raw_data(), input$bait_col, input$prey_col, input$intensity_col)
+    selectInput("other_cols", "Other columns",
+                choices = setdiff(names(raw_data()),
+                                  c(input$bait_col, input$prey_col, input$intensity_col)),
+                multiple = TRUE)
+  })
+  
+  selected_data <- reactive({
+    req(raw_data(), input$bait_col, input$prey_col, input$intensity_col)
+    cols <- unique(c(input$bait_col, input$prey_col, input$intensity_col, input$other_cols))
+    raw_data()[, cols, drop = FALSE]
+  })
+  renamed_display <- function(df) {
+    df %>% rename(
+      Bait      = .data[[input$bait_col]],
+      Prey      = .data[[input$prey_col]],
+      Intensity = .data[[input$intensity_col]]
+    )
+  }
+  output$selected_cols_table <- renderDT({
+    req(selected_data()); datatable(renamed_display(selected_data()), options = list(scrollX = TRUE))
+  })
+  
+  # ---------- Filtering tab (imputation applied only for this t-test) ----------
+  output$fm_control_baits_ui <- renderUI({
+    req(selected_data())
+    selectizeInput("fm_control_baits", "Control baits",
+                   choices = sort(unique(selected_data()[[input$bait_col]])),
+                   multiple = TRUE)
+  })
+  output$fm_test_bait_ui <- renderUI({
+    req(selected_data())
+    selectizeInput("fm_test_bait", "Test bait",
+                   choices = sort(unique(selected_data()[[input$bait_col]])),
+                   multiple = FALSE)
+  })
+  
+  fm_ttest_tbl <- reactive({
+    req(selected_data(), input$fm_control_baits, input$fm_test_bait)
+    # start from selected_data each time, then apply imputation setting for this tab
+    df <- selected_data()
+    
+    # pull vectors
+    bait_v <- df[[input$bait_col]]
+    prey_v <- df[[input$prey_col]]
+    qty_v  <- num_clean(df[[input$intensity_col]])
+    
+    # impute for this calculation
+    method <- if (is.null(input$fm_impute)) "none" else input$fm_impute
+    if (method == "remove") {
+      keep <- is.finite(qty_v)
+      df    <- df[keep, , drop = FALSE]
+      bait_v <- df[[input$bait_col]]
+      prey_v <- df[[input$prey_col]]
+      qty_v  <- num_clean(df[[input$intensity_col]])
+    } else if (method == "zero") {
+      qty_v[!is.finite(qty_v)] <- 0
+    } else if (method == "mean") {
+      mu <- mean(qty_v, na.rm = TRUE)
+      qty_v[!is.finite(qty_v)] <- mu
+    }
+    
+    ctrls <- input$fm_control_baits
+    test  <- input$fm_test_bait
+    preys <- sort(unique(prey_v[bait_v %in% c(test, ctrls)]))
+    
+    res <- lapply(preys, function(pr) {
+      v_ctrl <- qty_v[prey_v == pr & bait_v %in% ctrls]
+      v_test <- qty_v[prey_v == pr & bait_v == test]
+      st <- safe_ttest(v_test, v_ctrl)
+      data.frame(
+        Prey         = pr,
+        Control_Mean = mean(v_ctrl, na.rm = TRUE),
+        Control_N    = n_finite(v_ctrl),
+        Test_Bait    = test,
+        Test_Mean    = mean(v_test, na.rm = TRUE),
+        Test_N       = n_finite(v_test),
+        Delta        = mean(v_test, na.rm = TRUE) - mean(v_ctrl, na.rm = TRUE),
+        t            = st$t,
+        p            = st$p,
+        stringsAsFactors = FALSE
+      )
+    }) %>% bind_rows()
+    
+    idx <- which(!is.na(res$p))
+    res$q <- NA_real_
+    if (length(idx) > 0) res$q[idx] <- p.adjust(res$p[idx], method = "BH")
+    res
+  })
+  
+  output$filter_ttest_table <- renderDT({ req(fm_ttest_tbl()); datatable(fm_ttest_tbl(), options = list(scrollX = TRUE)) })
+  output$fm_status <- renderText({
+    req(fm_ttest_tbl())
+    bad <- fm_ttest_tbl() %>% dplyr::filter(is.na(p))
+    if (nrow(bad) > 0) paste0("Note: ", nrow(bad), " prey lacked at least 2 finite values in both groups. They are shown with NA for p and t.")
+    else "All rows have valid group sizes for t-test."
+  })
+  output$download_filter_ttest <- downloadHandler(
+    filename = function() paste0("ttest_controls_vs_", input$fm_test_bait, "_", Sys.Date(), ".xlsx"),
+    content = function(file) {
+      req(fm_ttest_tbl())
+      wb <- createWorkbook()
+      addWorksheet(wb, "t_test"); writeData(wb, "t_test", fm_ttest_tbl())
+      addWorksheet(wb, "meta");   writeData(wb, "meta",
+                                            data.frame(Control_Baits = paste(input$fm_control_baits, collapse = ", "),
+                                                       Test_Bait = input$fm_test_bait,
+                                                       Imputation = input$fm_impute,
+                                                       stringsAsFactors = FALSE))
+      saveWorkbook(wb, file, overwrite = TRUE)
+    }
+  )
+  observeEvent(input$save_bait1, { req(fm_ttest_tbl()); saved$bait1 <- list(table=fm_ttest_tbl(), test=input$fm_test_bait, controls=input$fm_control_baits) })
+  observeEvent(input$save_bait2, { req(fm_ttest_tbl()); saved$bait2 <- list(table=fm_ttest_tbl(), test=input$fm_test_bait, controls=input$fm_control_baits) })
+  
+  # ---------- Control & group (imputation applied for this comparison) ----------
+  observe({
+    req(selected_data(), input$bait_col)
+    baits <- sort(unique(selected_data()[[input$bait_col]]))
+    updateSelectizeInput(session, "control_bait", choices = baits)
+    updateSelectizeInput(session, "test_bait",    choices = baits)
+  })
+  
+  ctrl_data <- reactive({
+    req(selected_data(), input$control_bait, input$test_bait)
+    df <- selected_data()
+    
+    # vectors
+    bait_v <- df[[input$bait_col]]
+    prey_v <- df[[input$prey_col]]
+    qty_v  <- num_clean(df[[input$intensity_col]])
+    
+    # impute per setting on this tab
+    method <- if (is.null(input$ctrl_impute)) "none" else input$ctrl_impute
+    if (method == "remove") {
+      keep <- is.finite(qty_v)
+      df    <- df[keep, , drop = FALSE]
+      bait_v <- df[[input$bait_col]]
+      prey_v <- df[[input$prey_col]]
+      qty_v  <- num_clean(df[[input$intensity_col]])
+    } else if (method == "zero") {
+      qty_v[!is.finite(qty_v)] <- 0
+    } else if (method == "mean") {
+      mu <- mean(qty_v, na.rm = TRUE)
+      qty_v[!is.finite(qty_v)] <- mu
+    }
+    
+    ctrls <- input$control_bait
+    test  <- input$test_bait
+    
+    i_ctrl <- which(bait_v %in% ctrls)
+    i_test <- which(bait_v == test)
+    shared_preys <- intersect(prey_v[i_ctrl], prey_v[i_test])
+    
+    shared <- lapply(shared_preys, function(pr) {
+      v_ctrl <- qty_v[prey_v == pr & bait_v %in% ctrls]
+      if (compress_on()) {
+        v_ctrl <- sort(v_ctrl[is.finite(v_ctrl)], decreasing = TRUE)
+        v_ctrl <- v_ctrl[seq_len(min(3, length(v_ctrl)))]
+      }
+      v_test <- qty_v[prey_v == pr & bait_v == test]
+      st <- safe_ttest(v_test, v_ctrl)
+      data.frame(
+        Prey         = pr,
+        Control_Mean = mean(v_ctrl, na.rm = TRUE),
+        Control_N    = n_finite(v_ctrl),
+        Test_Mean    = mean(v_test, na.rm = TRUE),
+        Test_N       = n_finite(v_test),
+        t            = st$t,
+        p            = st$p,
+        stringsAsFactors = FALSE
+      )
+    }) %>% bind_rows()
+    
+    idx <- which(!is.na(shared$p))
+    shared$q <- NA_real_
+    if (length(idx) > 0) shared$q[idx] <- p.adjust(shared$p[idx], method = "BH")
+    shared <- shared %>% dplyr::filter(!is.na(q) & q <= input$ctrl_q / 100)
+    
+    uc <- df[prey_v %in% setdiff(prey_v[i_ctrl], prey_v[i_test]) & bait_v %in% ctrls,
+             c(input$prey_col, input$intensity_col)]
+    ut <- df[prey_v %in% setdiff(prey_v[i_test], prey_v[i_ctrl]) & bait_v == test,
+             c(input$prey_col, input$intensity_col)]
+    list(shared = shared, unique_control = uc, unique_test = ut)
+  })
+  output$ctrl_shared_table   <- renderDT({ req(ctrl_data()); datatable(ctrl_data()$shared, options = list(scrollX = TRUE)) })
+  output$ctrl_unique_control <- renderDT({ req(ctrl_data()); datatable(ctrl_data()$unique_control, options = list(scrollX = TRUE)) })
+  output$ctrl_unique_bait    <- renderDT({ req(ctrl_data()); datatable(ctrl_data()$unique_test, options = list(scrollX = TRUE)) })
+  
+  # ---------- Summary ----------
+  filtered_data <- reactive({ selected_data() }) # keep existing pipeline intact
+  summary_data <- reactive({
+    req(filtered_data(), input$intensity_col)
+    df <- filtered_data()
+    df[[input$intensity_col]] <- num_clean(df[[input$intensity_col]])
+    df %>% group_by(Group = .data[[input$bait_col]]) %>%
+      summarise(Avg = mean(.data[[input$intensity_col]], na.rm = TRUE),
+                Count = n(), .groups = "drop")
+  })
+  output$processed_data_table <- renderDT({ req(filtered_data()); datatable(renamed_display(filtered_data()), options = list(scrollX = TRUE)) })
+  output$summary_table        <- renderDT({ req(summary_data());   datatable(summary_data(), options = list(scrollX = TRUE)) })
+  output$download_report      <- downloadHandler(filename = function() paste0("data_", Sys.Date(), ".csv"),
+                                                 content  = function(f) write.csv(filtered_data(), f, row.names = FALSE))
+  output$download_summary     <- downloadHandler(filename = function() paste0("summary_", Sys.Date(), ".csv"),
+                                                 content  = function(f) write.csv(summary_data(), f, row.names = FALSE))
+  
+  # ---------- Comparison using saved baits ----------
+  output$bait1_label <- renderText({
+    if (is.null(saved$bait1)) "No Bait 1 saved yet" else paste0("Test bait: ", saved$bait1$test, " | Controls: ", paste(saved$bait1$controls, collapse = ", "))
+  })
+  output$bait2_label <- renderText({
+    if (is.null(saved$bait2)) "No Bait 2 saved yet" else paste0("Test bait: ", saved$bait2$test, " | Controls: ", paste(saved$bait2$controls, collapse = ", "))
+  })
+  output$bait1_preview <- renderDT({ req(saved$bait1); datatable(saved$bait1$table, options = list(scrollX = TRUE)) })
+  output$bait2_preview <- renderDT({ req(saved$bait2); datatable(saved$bait2$table, options = list(scrollX = TRUE)) })
+  
+  saved_comp_table <- reactive({
+    req(saved$bait1, saved$bait2, selected_data(), input$saved_comp_q)
+    df <- selected_data()
+    bait_v <- df[[input$bait_col]]
+    prey_v <- df[[input$prey_col]]
+    qty_v  <- num_clean(df[[input$intensity_col]])
+    test1 <- saved$bait1$test; test2 <- saved$bait2$test
+    
+    shared_preys <- intersect(saved$bait1$table$Prey, saved$bait2$table$Prey)
+    if (length(shared_preys) == 0) return(data.frame())
+    
+    res <- lapply(shared_preys, function(pr) {
+      v1 <- qty_v[prey_v == pr & bait_v == test1]
+      v2 <- qty_v[prey_v == pr & bait_v == test2]
+      st <- safe_ttest(v1, v2)
+      data.frame(
+        Prey       = pr,
+        Bait1_Test = test1,
+        Bait2_Test = test2,
+        Mean_Bait1 = mean(v1, na.rm = TRUE),
+        N_Bait1    = n_finite(v1),
+        Mean_Bait2 = mean(v2, na.rm = TRUE),
+        N_Bait2    = n_finite(v2),
+        Delta      = mean(v1, na.rm = TRUE) - mean(v2, na.rm = TRUE),
+        t          = st$t,
+        p          = st$p,
+        stringsAsFactors = FALSE
+      )
+    }) %>% bind_rows()
+    
+    idx <- which(!is.na(res$p)); res$q <- NA_real_
+    if (length(idx) > 0) res$q[idx] <- p.adjust(res$p[idx], method = "BH")
+    res %>% dplyr::filter(!is.na(q) & q <= input$saved_comp_q / 100)
+  })
+  output$saved_comp_table <- renderDT({ req(saved_comp_table()); datatable(saved_comp_table(), options = list(scrollX = TRUE)) })
+  output$download_saved_comparison <- downloadHandler(
+    filename = function() paste0("comparison_Bait1_vs_Bait2_", Sys.Date(), ".xlsx"),
+    content = function(file) {
+      req(saved_comp_table())
+      wb <- createWorkbook()
+      addWorksheet(wb, "Bait1_vs_Bait2"); writeData(wb, "Bait1_vs_Bait2", saved_comp_table())
+      saveWorkbook(wb, file, overwrite = TRUE)
+    }
+  )
+  
+  # ---------- Saved analysis ----------
+  output$saved_preys_ui <- renderUI({
+    if (is.null(saved$bait1) || is.null(saved$bait2)) {
+      helpText("Save Bait 1 and Bait 2 in the Filtering tab to enable this section.")
+    } else {
+      common <- intersect(saved$bait1$table$Prey, saved$bait2$table$Prey)
+      selectizeInput("saved_preys", "Shared preys", choices = common, multiple = TRUE, selected = common)
+    }
+  })
+  saved_analysis_tbl <- reactive({
+    req(saved$bait1, saved$bait2, input$saved_preys, selected_data(), input$saved_analysis_q)
+    df <- selected_data()
+    bait_v <- df[[input$bait_col]]; prey_v <- df[[input$prey_col]]; qty_v <- num_clean(df[[input$intensity_col]])
+    test1 <- saved$bait1$test; test2 <- saved$bait2$test
+    
+    res <- lapply(input$saved_preys, function(pr) {
+      v1 <- qty_v[prey_v == pr & bait_v == test1]
+      v2 <- qty_v[prey_v == pr & bait_v == test2]
+      st <- safe_ttest(v1, v2)
+      data.frame(
+        Prey       = pr,
+        Bait1_Test = test1,
+        Bait2_Test = test2,
+        Mean_Bait1 = mean(v1, na.rm = TRUE),
+        N_Bait1    = n_finite(v1),
+        Mean_Bait2 = mean(v2, na.rm = TRUE),
+        N_Bait2    = n_finite(v2),
+        Delta      = mean(v1, na.rm = TRUE) - mean(v2, na.rm = TRUE),
+        t          = st$t,
+        p          = st$p,
+        stringsAsFactors = FALSE
+      )
+    }) %>% bind_rows()
+    
+    idx <- which(!is.na(res$p)); res$q <- NA_real_
+    if (length(idx) > 0) res$q[idx] <- p.adjust(res$p[idx], method = "BH")
+    res %>% dplyr::filter(!is.na(q) & q <= input$saved_analysis_q / 100)
+  })
+  output$saved_analysis_table <- renderDT({ req(saved_analysis_tbl()); datatable(saved_analysis_tbl(), options = list(scrollX = TRUE)) })
+  output$saved_analysis_text  <- renderPrint({ req(saved_analysis_tbl()); print(saved_analysis_tbl()) })
+  
+  # ---------- Manual analysis ----------
+  output$analysis_control_ui <- renderUI({
+    req(selected_data())
+    selectizeInput("analysis_controls", "Control baits",
+                   choices = unique(selected_data()[[input$bait_col]]),
+                   multiple = TRUE)
+  })
+  output$analysis_test_ui <- renderUI({
+    req(selected_data())
+    selectizeInput("analysis_tests", "Baits of interest",
+                   choices = unique(selected_data()[[input$bait_col]]),
+                   multiple = TRUE, options = list(maxItems = 2))
+  })
+  output$analysis_preys_ui <- renderUI({
+    req(selected_data(), input$analysis_tests)
+    if (length(input$analysis_tests) < 2) return(helpText("Pick two baits to see shared prey."))
+    shared <- intersect(
+      selected_data()[[input$prey_col]][selected_data()[[input$bait_col]] == input$analysis_tests[1]],
+      selected_data()[[input$prey_col]][selected_data()[[input$bait_col]] == input$analysis_tests[2]]
+    )
+    selectizeInput("analysis_preys", "Shared prey", choices = shared, multiple = TRUE)
+  })
+  analysis_results <- reactive({
+    req(selected_data(), input$analysis_controls, input$analysis_tests, input$analysis_preys, input$manual_analysis_q)
+    df <- selected_data()
+    bait_v <- df[[input$bait_col]]; prey_v <- df[[input$prey_col]]; qty_v <- num_clean(df[[input$intensity_col]])
+    ctrls <- input$analysis_controls; tests <- input$analysis_tests
+    
+    out <- lapply(input$analysis_preys, function(pr) {
+      v_ctrl    <- qty_v[prey_v == pr & bait_v %in% ctrls]
+      mean_ctrl <- mean(v_ctrl, na.rm = TRUE)
+      row <- list(Prey = pr, Control_Mean = mean_ctrl, Control_N = n_finite(v_ctrl))
+      for (b in seq_along(tests)) {
+        v_test <- qty_v[prey_v == pr & bait_v == tests[b]]
+        st <- safe_ttest(v_test, v_ctrl)
+        row[[paste0("Test", b, "_Mean")]] <- mean(v_test, na.rm = TRUE)
+        row[[paste0("Test", b, "_N")]]    <- n_finite(v_test)
+        row[[paste0("p", b)]] <- st$p
+        row[[paste0("t", b)]] <- st$t
+      }
+      as.data.frame(row, stringsAsFactors = FALSE)
+    }) %>% bind_rows()
+    
+    p_cols <- grep("^p", names(out), value = TRUE)
+    for (pc in p_cols) {
+      idx <- which(!is.na(out[[pc]])); qv <- rep(NA_real_, nrow(out))
+      if (length(idx) > 0) qv[idx] <- p.adjust(out[[pc]][idx], method = "BH")
+      out[[sub("^p", "q", pc)]] <- qv
+    }
+    q_cols <- grep("^q", names(out), value = TRUE)
+    if (length(q_cols) > 0) {
+      keep <- apply(out[q_cols], 1, function(r) any(!is.na(r) & as.numeric(r) <= input$manual_analysis_q / 100))
+      out <- out[keep, , drop = FALSE]
+    }
+    out
+  })
+  output$analysis_table <- renderDT({ req(analysis_results()); datatable(analysis_results(), options = list(scrollX = TRUE)) })
+  output$analysis_text  <- renderPrint({ req(analysis_results()); print(analysis_results()) })
+}
+
+shinyApp(ui, server)
